@@ -119,7 +119,7 @@ class Pipeline:
         for message in messages:
             if len(message["content"]) > 1:
                 images.append(message["content"][1]["image_url"]["url"])
-        images = np.array([read_b64_image(image) for image in images])
+        images = [read_b64_image(image) for image in images]
         image_tokens = 0
         if self.detail == "high":
             for image in images:
@@ -139,7 +139,9 @@ class Pipeline:
         )
         return response.choices[0].message.content
 
-    def run_agent_loop(self, table, messages):
+    def run_agent_loop(self, table, messages, retries_left=None):
+        if retries_left is None:
+            retries_left = self.num_exec_retries
         vars = {
             "table": table,
             "open_image": open_image,
@@ -155,9 +157,9 @@ class Pipeline:
             return code_to_exec
         except Exception:
             print(traceback.format_exc())
-            if self.num_exec_retries == 0:
+            if retries_left <= 0:
                 return None
-            self.num_exec_retries -= 1
+            retries_left -= 1
             system_message = {
                 "role": "system",
                 "content": [
@@ -167,14 +169,14 @@ class Pipeline:
                             "Your code failed to execute. This is the error message:\n"
                             + traceback.format_exc()
                             + "You have "
-                            + str(self.num_exec_retries)
+                            + str(retries_left)
                             + " attempts left."
                         ),
                     }
                 ],
             }
             messages.append(system_message)
-            return self.run_agent_loop(table, messages)
+            return self.run_agent_loop(table, messages, retries_left)
 
     def sanitize_exec_code(self, query: str) -> str:
         # Removes `, whitespace & python from start
@@ -307,7 +309,8 @@ class Pipeline:
                     }
                 )
         assistant_messages = [
-            {"role": "assistant", "content": [{"type": "text", "text": prev_answer}]} for prev_answer in prev_answers
+            {"role": "assistant", "content": [{"type": "text", "text": prev_answer}]}
+            for prev_answer in (prev_answers or [])
         ]
         messages = [system_message, user_messages[0]]
         if len(user_messages) > 1 and assistant_messages:  # If there are prior interactions
@@ -316,16 +319,17 @@ class Pipeline:
         # Ensure prompt is not too long
         num_tokens = self.count_tokens(messages)
         if num_tokens > self.max_input_tokens:  # If the prompt is too long
-            while num_tokens > self.max_input_tokens and len(messages) > 3:
-                messages.pop(2)  # Remove the user's message
-                messages.pop(3)  # Remove the assistant's message
+            while num_tokens > self.max_input_tokens and len(messages) > 2:
+                messages.pop(1)  # Remove the user's message
+                if len(messages) > 2:
+                    messages.pop(1)  # Remove the assistant's message
                 num_tokens = self.count_tokens(messages)
-            if num_tokens > self.max_input_tokens and len(messages) == 3:  # If this is the first question
-                user_message = messages[2]["content"][0]["text"]
+            if num_tokens > self.max_input_tokens and len(messages) == 2:  # If this is the first question
+                user_message = messages[1]["content"][0]["text"]
                 truncated_message = self.encoder.decode(
                     self.encoder.encode(user_message)[: -num_tokens + self.max_input_tokens]
                 )  # Truncate the text
-                messages[2]["content"][0]["text"] = truncated_message
+                messages[1]["content"][0]["text"] = truncated_message
 
         # Main logic
         code_to_exec = self.run_agent_loop(table, messages)
